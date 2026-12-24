@@ -2,9 +2,11 @@ package repositories
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/romaxa55/iptv-parser/internal/models"
 )
 
@@ -236,45 +238,94 @@ func (r *IPTVRepository) GetFeaturedNowPlaying(limit int) ([]*NowPlayingItem, er
 	return items, nil
 }
 
-func (r *IPTVRepository) InsertEpgProgramsBatch(programs []*models.EpgProgram) (int, error) {
-	if len(programs) == 0 {
-		return 0, nil
+// epgSyncLockKey is the advisory lock that keeps the guide load single across API replicas.
+const epgSyncLockKey int64 = 7_300_142_042
+
+// ErrEpgSyncInProgress means another replica or request is loading the guide right now.
+var ErrEpgSyncInProgress = errors.New("another EPG sync is in progress")
+
+// ReplaceEpgPrograms swaps the whole guide in one transaction. fill streams the new rows into a temporary
+// table, which writes no WAL; only then the old rows go. On any error readers keep the previous guide.
+// There is no context on purpose: lib/pq reads the connection in the background during COPY, and the rollback
+// database/sql starts on a cancelled context races with it. fill must limit its own time.
+func (r *IPTVRepository) ReplaceEpgPrograms(fill func(add func(*models.EpgProgram) error) error) (int64, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	// The keepalives drop the lock within a minute when the node of this pod disappears during the COPY
+	if _, err := tx.Exec(`
+		SET LOCAL statement_timeout = '20min';
+		SET LOCAL tcp_keepalives_idle = 30;
+		SET LOCAL tcp_keepalives_interval = 10;
+		SET LOCAL tcp_keepalives_count = 3;
+		SET LOCAL client_connection_check_interval = '5s'`); err != nil {
+		return 0, err
+	}
+	var locked bool
+	if err := tx.QueryRow("SELECT pg_try_advisory_xact_lock($1)", epgSyncLockKey).Scan(&locked); err != nil {
+		return 0, fmt.Errorf("epg sync lock: %w", err)
+	}
+	if !locked {
+		return 0, ErrEpgSyncInProgress
 	}
 
-	const chunkSize = 100
-	total := 0
-
-	for i := 0; i < len(programs); i += chunkSize {
-		end := i + chunkSize
-		if end > len(programs) {
-			end = len(programs)
-		}
-		chunk := programs[i:end]
-
-		query := "INSERT INTO epg_programs (channel_id, title, description, category, icon, start_time, end_time, lang) VALUES "
-		args := make([]interface{}, 0, len(chunk)*8)
-		for j, p := range chunk {
-			if j > 0 {
-				query += ","
-			}
-			base := j * 8
-			query += fmt.Sprintf("($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8)
-			args = append(args, p.ChannelID, p.Title, p.Description,
-				p.Category, p.Icon, p.StartTime, p.EndTime, p.Lang)
-		}
-		query += " ON CONFLICT DO NOTHING"
-
-		result, err := r.db.Exec(query, args...)
-		if err != nil {
-			r.logger.Warnf("Failed to insert EPG batch chunk at %d: %v", i, err)
-			continue
-		}
-		n, _ := result.RowsAffected()
-		total += int(n)
+	// Explicit columns: a copy of epg_programs would keep that table locked during the whole download
+	if _, err := tx.Exec(`
+		CREATE TEMP TABLE epg_new (
+			channel_id INT, title TEXT, description TEXT, category TEXT, icon TEXT,
+			start_time TIMESTAMPTZ, end_time TIMESTAMPTZ, lang TEXT
+		) ON COMMIT DROP`); err != nil {
+		return 0, fmt.Errorf("create epg_new: %w", err)
+	}
+	stmt, err := tx.Prepare(pq.CopyIn("epg_new",
+		"channel_id", "title", "description", "category", "icon", "start_time", "end_time", "lang"))
+	if err != nil {
+		return 0, fmt.Errorf("copy epg_new: %w", err)
+	}
+	defer stmt.Close() // ends the COPY before the rollback when fill fails
+	if err := fill(func(p *models.EpgProgram) error {
+		_, err := stmt.Exec(p.ChannelID, p.Title, p.Description, p.Category, p.Icon, p.StartTime, p.EndTime, p.Lang)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	if _, err := stmt.Exec(); err != nil {
+		return 0, fmt.Errorf("copy epg_new: %w", err)
+	}
+	if err := stmt.Close(); err != nil {
+		return 0, fmt.Errorf("copy epg_new: %w", err)
 	}
 
-	return total, nil
+	// Channel writes wait until the commit: a cascading channel delete would deadlock with the lines below
+	if _, err := tx.Exec("LOCK TABLE channels IN SHARE MODE"); err != nil {
+		return 0, fmt.Errorf("lock channels: %w", err)
+	}
+	if _, err := tx.Exec("DELETE FROM epg_programs"); err != nil {
+		return 0, fmt.Errorf("delete old epg: %w", err)
+	}
+	// JOIN: a channel can leave the playlist while the feed is being read
+	res, err := tx.Exec(`
+		INSERT INTO epg_programs (channel_id, title, description, category, icon, start_time, end_time, lang)
+		SELECT n.channel_id, n.title, n.description, n.category, n.icon, n.start_time, n.end_time, n.lang
+		FROM epg_new n JOIN channels c ON c.id = n.channel_id
+		ORDER BY n.channel_id, n.start_time`)
+	if err != nil {
+		return 0, fmt.Errorf("insert epg: %w", err)
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if inserted == 0 {
+		return 0, errors.New("the feed has no current or upcoming programmes for our channels, keeping the previous guide")
+	}
+	if _, err := tx.Exec("UPDATE config SET last_epg_sync = clock_timestamp() WHERE id = 1"); err != nil {
+		return 0, fmt.Errorf("update last_epg_sync: %w", err)
+	}
+	return inserted, tx.Commit()
 }
 
 func (r *IPTVRepository) GetMoviesNowPlaying(limit, offset int) ([]*NowPlayingItem, int, error) {
@@ -385,11 +436,6 @@ func (r *IPTVRepository) DeleteOldEpgPrograms() (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected()
-}
-
-func (r *IPTVRepository) TruncateEpgPrograms() error {
-	_, err := r.db.Exec("TRUNCATE epg_programs")
-	return err
 }
 
 func (r *IPTVRepository) GetConfig() (playlistURL, epgURL string, err error) {

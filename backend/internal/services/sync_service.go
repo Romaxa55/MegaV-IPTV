@@ -3,14 +3,13 @@ package services
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/romaxa55/iptv-parser/internal/models"
@@ -134,12 +133,14 @@ func parseM3U(r io.Reader) ([]m3uEntry, error) {
 	return entries, scanner.Err()
 }
 
-// --- EPG Sync (streaming XML + parallel DB writers) ---
+// --- EPG Sync (streaming XML into one transaction) ---
 
-const (
-	epgBatchSize = 5000
-	epgDBWriters = 4
-)
+// epgSyncTimeout ends a hung download: it must not hold the sync lock forever.
+const epgSyncTimeout = 15 * time.Minute
+
+type epgStats struct {
+	channels, programmes, ended int
+}
 
 type xmlChannel struct {
 	ID           string   `xml:"id,attr"`
@@ -161,20 +162,49 @@ type xmlProgramme struct {
 	} `xml:"icon"`
 }
 
+// SyncEPG reloads the whole guide. It returns repositories.ErrEpgSyncInProgress when another replica is
+// already loading: two loads at once stored every programme twice.
 func (s *SyncService) SyncEPG(epgURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), epgSyncTimeout)
+	defer cancel()
+
+	var stats epgStats
+	inserted, err := s.repo.ReplaceEpgPrograms(func(add func(*models.EpgProgram) error) error {
+		var err error
+		stats, err = s.streamEPG(ctx, epgURL, add)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	s.logger.Infof("EPG sync done: %d channels, %d programmes parsed, %d already ended, %d inserted",
+		stats.channels, stats.programmes, stats.ended, inserted)
+	return nil
+}
+
+// streamEPG reads the XMLTV feed and passes current and upcoming programmes of our channels to add.
+func (s *SyncService) streamEPG(ctx context.Context, epgURL string, add func(*models.EpgProgram) error) (stats epgStats, err error) {
 	s.logger.Infof("Fetching EPG: %s", epgURL)
 
-	resp, err := http.Get(epgURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, epgURL, nil)
 	if err != nil {
-		return fmt.Errorf("fetch epg: %w", err)
+		return stats, fmt.Errorf("fetch epg: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return stats, fmt.Errorf("fetch epg: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return stats, fmt.Errorf("fetch epg: status %s", resp.Status)
+	}
 
 	var reader io.Reader = resp.Body
 	if strings.HasSuffix(epgURL, ".gz") {
 		gz, err := gzip.NewReader(resp.Body)
 		if err != nil {
-			return fmt.Errorf("gzip reader: %w", err)
+			return stats, fmt.Errorf("gzip reader: %w", err)
 		}
 		defer gz.Close()
 		reader = gz
@@ -191,31 +221,7 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 
 	channelsByName, err := s.repo.GetAllChannelsByName()
 	if err != nil {
-		return fmt.Errorf("get channels by name: %w", err)
-	}
-
-	if err := s.repo.TruncateEpgPrograms(); err != nil {
-		return fmt.Errorf("truncate epg: %w", err)
-	}
-
-	// Parallel DB writers: read batches from channel, write concurrently
-	batchCh := make(chan []*models.EpgProgram, epgDBWriters*2)
-	var totalInserted int64
-	var writerWg sync.WaitGroup
-
-	for i := 0; i < epgDBWriters; i++ {
-		writerWg.Add(1)
-		go func(workerID int) {
-			defer writerWg.Done()
-			for batch := range batchCh {
-				n, err := s.repo.InsertEpgProgramsBatch(batch)
-				if err != nil {
-					s.logger.Errorf("EPG writer %d: insert batch error: %v", workerID, err)
-					continue
-				}
-				atomic.AddInt64(&totalInserted, int64(n))
-			}
-		}(i)
+		return stats, fmt.Errorf("get channels by name: %w", err)
 	}
 
 	// Build normalized name index for fuzzy matching (multiple DB channels may share a normalized name)
@@ -227,9 +233,7 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 
 	// Streaming parse: decode element-by-element
 	var epgToDBChannels map[string][]int
-	batch := make([]*models.EpgProgram, 0, epgBatchSize)
-	channelCount := 0
-	programmeCount := 0
+	now := time.Now()
 
 	for {
 		tok, err := decoder.Token()
@@ -237,9 +241,7 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 			break
 		}
 		if err != nil {
-			close(batchCh)
-			writerWg.Wait()
-			return fmt.Errorf("xml token: %w", err)
+			return stats, fmt.Errorf("xml token: %w", err)
 		}
 
 		se, ok := tok.(xml.StartElement)
@@ -258,7 +260,7 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 			if ch.Icon.Src != "" {
 				epgChannelLogos[ch.ID] = ch.Icon.Src
 			}
-			channelCount++
+			stats.channels++
 
 		case "programme":
 			if epgToDBChannels == nil {
@@ -288,8 +290,8 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 					totalMapped += len(ids)
 				}
 				s.logger.Infof("Parsed %d EPG channels, matched %d EPG->%d DB channels (exact=%d, fuzzy=%d), unmatched=%d",
-					channelCount, len(epgToDBChannels), totalMapped, exactMatch, fuzzyMatch,
-					channelCount-len(epgToDBChannels))
+					stats.channels, len(epgToDBChannels), totalMapped, exactMatch, fuzzyMatch,
+					stats.channels-len(epgToDBChannels))
 
 				unmatchedSample := 0
 				for epgID, displayNames := range epgChannelNames {
@@ -323,7 +325,7 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 				s.logger.Warnf("skip bad programme element: %v", err)
 				continue
 			}
-			programmeCount++
+			stats.programmes++
 
 			dbChannelIDs, ok := epgToDBChannels[prog.Channel]
 			if !ok {
@@ -336,6 +338,11 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 			}
 			endTime, err := parseXMLTVTime(prog.Stop)
 			if err != nil {
+				continue
+			}
+			// The API shows only current and upcoming programmes, the feed carries a week of the past
+			if !endTime.After(now) {
+				stats.ended++
 				continue
 			}
 
@@ -356,27 +363,14 @@ func (s *SyncService) SyncEPG(epgURL string) error {
 					p.Icon = &prog.Icon.Src
 				}
 
-				batch = append(batch, p)
-
-				if len(batch) >= epgBatchSize {
-					batchCh <- batch
-					batch = make([]*models.EpgProgram, 0, epgBatchSize)
+				if err := add(p); err != nil {
+					return stats, fmt.Errorf("store programme: %w", err)
 				}
 			}
 		}
 	}
 
-	// Flush remaining
-	if len(batch) > 0 {
-		batchCh <- batch
-	}
-	close(batchCh)
-	writerWg.Wait()
-
-	s.logger.Infof("EPG sync done: %d channels, %d programmes parsed, %d inserted (%d DB writers)",
-		channelCount, programmeCount, atomic.LoadInt64(&totalInserted), epgDBWriters)
-	_ = s.repo.UpdateSyncTime("last_epg_sync")
-	return nil
+	return stats, nil
 }
 
 func appendUnique(slice []int, val int) []int {

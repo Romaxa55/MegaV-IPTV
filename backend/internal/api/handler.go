@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -454,7 +455,10 @@ func (h *Handler) SyncEPG(c *gin.Context) {
 	}
 
 	syncService := services.NewSyncService(h.repo, h.logger)
-	if err := syncService.SyncEPG(epgURL); err != nil {
+	if err := syncService.SyncEPG(epgURL); errors.Is(err, repositories.ErrEpgSyncInProgress) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	} else if err != nil {
 		h.logger.WithError(err).Error("EPG sync failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -478,7 +482,10 @@ func (h *Handler) SyncAll(c *gin.Context) {
 		return
 	}
 
-	if err := syncService.SyncEPG(epgURL); err != nil {
+	if err := syncService.SyncEPG(epgURL); errors.Is(err, repositories.ErrEpgSyncInProgress) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	} else if err != nil {
 		h.logger.WithError(err).Error("EPG sync failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "EPG sync: " + err.Error()})
 		return
