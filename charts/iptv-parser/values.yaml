@@ -17,7 +17,7 @@ postgresql:
 
 # Redis (shared from megav namespace)
 redis:
-  host: "redis-master.megav.svc.cluster.local"
+  host: "redis-ha-master.megav.svc.cluster.local"
   port: "6379"
   existingSecret: "redis"
   passwordKey: "redis-password"
