@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net/http"
 	"os"
@@ -211,7 +212,9 @@ func runInitialSync(repo *repositories.IPTVRepository, logger *logrus.Logger) {
 	}
 
 	logger.Info("Running initial EPG sync...")
-	if err := syncService.SyncEPG(epgURL); err != nil {
+	if err := syncService.SyncEPG(epgURL); errors.Is(err, repositories.ErrEpgSyncInProgress) {
+		logger.Info("EPG sync skipped: another replica is loading the guide")
+	} else if err != nil {
 		logger.WithError(err).Error("Initial EPG sync failed")
 	}
 }
